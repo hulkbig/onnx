@@ -41,12 +41,19 @@ class StringNormalizer(OpRun):
                     stacklevel=1,
                 )
 
+        # Direct Python object feeds may contain float NaN even though
+        # ONNX STRING tensors cannot. Ignore it without dropping real empties.
+        values = (
+            value
+            for value in x.flat
+            if not (isinstance(value, (float, np.floating)) and np.isnan(value))
+        )
         stops = set(stopwords or ())
         if is_case_sensitive:
-            retained = [value for value in x.flat if value not in stops]
+            retained = [value for value in values if value not in stops]
         else:
             stops = {value.casefold() for value in stops}
-            retained = [value for value in x.flat if value.casefold() not in stops]
+            retained = [value for value in values if value.casefold() not in stops]
 
         if case_change_action == "LOWER":
             retained = [value.lower() for value in retained]

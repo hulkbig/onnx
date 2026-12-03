@@ -166,3 +166,37 @@ def test_string_normalizer_rejects_unknown_case_action():
     evaluator = ReferenceEvaluator(node, opsets={"": 10})
     with pytest.raises(RuntimeError, match="Unknown option for case_change_action"):
         evaluator.run(None, {"x": np.array(["Keep"], dtype=object)})
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+@pytest.mark.parametrize("sensitive", [False, True])
+@pytest.mark.parametrize(
+    "action,kept", [("NONE", "Keep"), ("LOWER", "keep"), ("UPPER", "KEEP")]
+)
+@pytest.mark.parametrize("nan", [float("nan"), np.float32("nan")])
+def test_string_normalizer_ignores_nan_in_direct_object_feed(
+    matrix, sensitive, action, kept, nan
+):
+    shape = [1, None] if matrix else [None]
+    x = np.array([nan, "", "Keep"], dtype=object)
+    if matrix:
+        x = x.reshape(1, -1)
+    node = helper.make_node(
+        "StringNormalizer",
+        ["x"],
+        ["y"],
+        case_change_action=action,
+        is_case_sensitive=int(sensitive),
+        locale="C",
+    )
+    graph = helper.make_graph(
+        [node],
+        "string_normalizer_nan",
+        [helper.make_tensor_value_info("x", TensorProto.STRING, shape)],
+        [helper.make_tensor_value_info("y", TensorProto.STRING, shape)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+    onnx.checker.check_model(model)
+    (result,) = ReferenceEvaluator(model).run(None, {"x": x})
+    expected = [["", kept]] if matrix else ["", kept]
+    assert result.tolist() == expected
