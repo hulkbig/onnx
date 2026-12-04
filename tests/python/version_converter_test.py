@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import os
 import struct
 import tempfile
@@ -29,6 +30,10 @@ MOD_OPSET_27 = 27
 MOD_OPSET_28 = 28
 EINSUM_OPSET_27 = 27
 EINSUM_OPSET_28 = 28
+
+skip_if_no_onnxruntime = pytest.mark.skipif(
+    importlib.util.find_spec("onnxruntime") is None, reason="onnxruntime not installed"
+)
 
 _UNARY_13 = "({T}[2, 3] x) => ({T}[2, 3] y) {{ y = {op}(x) }}"
 _BINARY_13 = "({T}[2, 3] a, {T}[2, 3] b) => ({T}[2, 3] y) {{ y = {op}(a, b) }}"
@@ -2546,6 +2551,179 @@ class TestVersionConverter:
             ReferenceEvaluator(converted).run(None, feeds)[0],
             ReferenceEvaluator(model).run(None, feeds)[0],
         )
+
+    @staticmethod
+    def _resize_13_model(
+        mode: str, use_sizes: bool
+    ) -> tuple[ModelProto, dict[str, np.ndarray]]:
+        inputs = ["X", "roi", "scales"] if not use_sizes else ["X", "roi", "", "sizes"]
+        initializers = [
+            helper.make_tensor("roi", TensorProto.FLOAT, [8], [0, 0, 0, 0, 1, 1, 1, 1]),
+            helper.make_tensor("scales", TensorProto.FLOAT, [4], [1, 1, 2, 2])
+            if not use_sizes
+            else helper.make_tensor("sizes", TensorProto.INT64, [4], [1, 1, 4, 4]),
+        ]
+        graph = helper.make_graph(
+            [helper.make_node("Resize", inputs, ["Y"], mode=mode)],
+            "test_resize_13_12",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, (1, 1, 2, 2))],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, (1, 1, 4, 4))],
+            initializers,
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        feeds = {"X": np.arange(4, dtype=np.float32).reshape(1, 1, 2, 2)}
+        return model, feeds
+
+    @pytest.mark.parametrize("mode", ["nearest", "linear"])
+    def test_resize_13_12_scales(self, mode: str) -> None:
+        model, feeds = self._resize_13_model(mode, use_sizes=False)
+        converted = self._converted(model.graph, helper.make_operatorsetid("", 13), 12)
+        resize = next(n for n in converted.graph.node if n.op_type == "Resize")
+        assert list(resize.input) == ["X", "roi", "scales"]
+        np.testing.assert_array_equal(
+            ReferenceEvaluator(converted).run(None, feeds)[0],
+            ReferenceEvaluator(model).run(None, feeds)[0],
+        )
+
+    @pytest.mark.parametrize("mode", ["nearest", "linear"])
+    def test_resize_13_12_sizes_inserts_empty_scales(self, mode: str) -> None:
+        model, feeds = self._resize_13_model(mode, use_sizes=True)
+        converted = self._converted(model.graph, helper.make_operatorsetid("", 13), 12)
+        resize = next(n for n in converted.graph.node if n.op_type == "Resize")
+        assert resize.input[0] == "X"
+        assert resize.input[1] == "roi"
+        assert resize.input[3] == "sizes"
+        # The inserted scales input is an empty float tensor Constant.
+        constant = next(
+            n
+            for n in converted.graph.node
+            if n.op_type == "Constant" and n.output[0] == resize.input[2]
+        )
+        value = constant.attribute[0].t
+        assert value.data_type == TensorProto.FLOAT
+        assert list(value.dims) == [0]
+        np.testing.assert_array_equal(
+            ReferenceEvaluator(converted).run(None, feeds)[0],
+            ReferenceEvaluator(model).run(None, feeds)[0],
+        )
+
+    @skip_if_no_onnxruntime
+    @pytest.mark.parametrize(
+        "case",
+        ["omitted_roi_scales", "omitted_roi_sizes", "empty_sizes", "empty_float_list"],
+    )
+    def test_resize_13_12_optional_inputs(self, case: str) -> None:
+        use_sizes = case in {"omitted_roi_sizes", "empty_float_list"}
+        model, feeds = self._resize_13_model("nearest", use_sizes=use_sizes)
+        resize = model.graph.node[0]
+        resize.input[1] = ""
+        if case == "empty_sizes":
+            resize.input.append("empty_sizes")
+            model.graph.initializer.append(
+                helper.make_tensor("empty_sizes", TensorProto.INT64, [0], [])
+            )
+        elif case == "empty_float_list":
+            constant = helper.make_node("Constant", [], ["empty_scales"])
+            constant.attribute.append(
+                helper.make_attribute(
+                    "value_floats", [], attr_type=onnx.AttributeProto.FLOATS
+                )
+            )
+            resize.input[2] = "empty_scales"
+            model.graph.node.insert(0, constant)
+        if case == "empty_sizes":
+            # Shape inference treats the zero-length optional input as absent,
+            # but ORT checks its presence before inspecting its length.
+            import onnxruntime as ort  # noqa: PLC0415
+
+            model.ir_version = 8
+            checker.check_model(model, full_check=True)
+            converted = onnx.version_converter.convert_version(model, 12)
+            checker.check_model(converted, full_check=True)
+            converted_resize = next(
+                n for n in converted.graph.node if n.op_type == "Resize"
+            )
+            assert list(converted_resize.input[2:]) == ["scales"]
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            actual = ort.InferenceSession(
+                converted.SerializeToString(),
+                options,
+                providers=["CPUExecutionProvider"],
+            ).run(None, feeds)[0]
+            np.testing.assert_array_equal(
+                actual, feeds["X"].repeat(2, axis=2).repeat(2, axis=3)
+            )
+        else:
+            self._check_resize_13_12_ort(model, feeds)
+
+    def test_resize_13_12_rejects_bfloat16(self) -> None:
+        graph = helper.make_graph(
+            [helper.make_node("Resize", ["X", "roi", "scales"], ["Y"], mode="nearest")],
+            "test_resize_13_12_bfloat16",
+            [
+                helper.make_tensor_value_info("X", TensorProto.BFLOAT16, (1, 1, 2, 2)),
+                helper.make_tensor_value_info("scales", TensorProto.FLOAT, (4,)),
+            ],
+            [helper.make_tensor_value_info("Y", TensorProto.BFLOAT16, (1, 1, 4, 4))],
+            [
+                helper.make_tensor(
+                    "roi", TensorProto.FLOAT, [8], [0, 0, 0, 0, 1, 1, 1, 1]
+                ),
+                helper.make_tensor("scales", TensorProto.FLOAT, [4], [1, 1, 2, 2]),
+            ],
+        )
+        with pytest.raises(RuntimeError, match="unallowed"):
+            self._converted(graph, helper.make_operatorsetid("", 13), 12)
+
+    def test_resize_13_12_rejects_scales_and_sizes(self) -> None:
+        graph = helper.make_graph(
+            [
+                helper.make_node(
+                    "Resize", ["X", "roi", "scales", "sizes"], ["Y"], mode="nearest"
+                )
+            ],
+            "test_resize_13_12_both",
+            [
+                helper.make_tensor_value_info("X", TensorProto.FLOAT, (1, 1, 2, 2)),
+                helper.make_tensor_value_info("scales", TensorProto.FLOAT, (4,)),
+                helper.make_tensor_value_info("sizes", TensorProto.INT64, (4,)),
+            ],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, (1, 1, 4, 4))],
+            [
+                helper.make_tensor(
+                    "roi", TensorProto.FLOAT, [8], [0, 0, 0, 0, 1, 1, 1, 1]
+                ),
+                helper.make_tensor("scales", TensorProto.FLOAT, [4], [1, 1, 2, 2]),
+                helper.make_tensor("sizes", TensorProto.INT64, [4], [1, 1, 4, 4]),
+            ],
+        )
+        with pytest.raises(RuntimeError, match="exactly one of 'scales' and 'sizes'"):
+            self._converted(graph, helper.make_operatorsetid("", 13), 12)
+
+    @staticmethod
+    def _check_resize_13_12_ort(model: ModelProto, feeds: dict[str, np.ndarray]) -> None:
+        import onnxruntime as ort  # noqa: PLC0415
+
+        model.ir_version = 8
+        checker.check_model(model, full_check=True)
+        converted = onnx.version_converter.convert_version(model, 12)
+        checker.check_model(converted, full_check=True)
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+
+        def run(m: ModelProto) -> list[np.ndarray]:
+            return ort.InferenceSession(
+                m.SerializeToString(), options, providers=["CPUExecutionProvider"]
+            ).run(None, feeds)
+
+        assert [v.name for v in converted.graph.output] == [
+            v.name for v in model.graph.output
+        ]
+        for actual, expected in zip(run(converted), run(model), strict=True):
+            assert actual.shape == expected.shape
+            np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
     # Test Scatter Adapter: 10 -> 11
     def test_scatter_10_11_bounds_check(self) -> None:
