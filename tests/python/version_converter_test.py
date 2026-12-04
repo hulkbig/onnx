@@ -2607,6 +2607,56 @@ class TestVersionConverter:
             ReferenceEvaluator(model).run(None, feeds)[0],
         )
 
+    @skip_if_no_onnxruntime
+    @pytest.mark.parametrize(
+        "case",
+        ["omitted_roi_scales", "omitted_roi_sizes", "empty_sizes", "empty_float_list"],
+    )
+    def test_resize_13_12_optional_inputs(self, case: str) -> None:
+        use_sizes = case in {"omitted_roi_sizes", "empty_float_list"}
+        model, feeds = self._resize_13_model("nearest", use_sizes=use_sizes)
+        resize = model.graph.node[0]
+        resize.input[1] = ""
+        if case == "empty_sizes":
+            resize.input.append("empty_sizes")
+            model.graph.initializer.append(
+                helper.make_tensor("empty_sizes", TensorProto.INT64, [0], [])
+            )
+        elif case == "empty_float_list":
+            constant = helper.make_node("Constant", [], ["empty_scales"])
+            constant.attribute.append(
+                helper.make_attribute(
+                    "value_floats", [], attr_type=onnx.AttributeProto.FLOATS
+                )
+            )
+            resize.input[2] = "empty_scales"
+            model.graph.node.insert(0, constant)
+        if case == "empty_sizes":
+            # Shape inference treats the zero-length optional input as absent,
+            # but ORT checks its presence before inspecting its length.
+            import onnxruntime as ort  # noqa: PLC0415
+
+            model.ir_version = 8
+            checker.check_model(model, full_check=True)
+            converted = onnx.version_converter.convert_version(model, 12)
+            checker.check_model(converted, full_check=True)
+            converted_resize = next(
+                n for n in converted.graph.node if n.op_type == "Resize"
+            )
+            assert list(converted_resize.input[2:]) == ["scales"]
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            actual = ort.InferenceSession(
+                converted.SerializeToString(),
+                options,
+                providers=["CPUExecutionProvider"],
+            ).run(None, feeds)[0]
+            np.testing.assert_array_equal(
+                actual, feeds["X"].repeat(2, axis=2).repeat(2, axis=3)
+            )
+        else:
+            self._check_13_12_ort(model, feeds)
+
     def test_resize_13_12_rejects_bfloat16(self) -> None:
         graph = helper.make_graph(
             [helper.make_node("Resize", ["X", "roi", "scales"], ["Y"], mode="nearest")],
@@ -3258,8 +3308,6 @@ class TestVersionConverter:
             ("Softmax", 12, 13, [("Flatten", 1), ("Softmax", -1)]),
             ("LogSoftmax", 12, 13, [("Flatten", 1), ("LogSoftmax", -1)]),
             ("Hardmax", 12, 13, [("Flatten", 1), ("Hardmax", -1)]),
-            ("Softmax", 13, 12, [("Softmax", 1)]),
-            ("LogSoftmax", 13, 12, [("LogSoftmax", 1)]),
             ("Scatter", 10, 11, [("ScatterElements", 1)]),
         ],
     )
@@ -3281,6 +3329,15 @@ class TestVersionConverter:
             if a.name == "axis"
         ]
         assert axes == expected
+
+    @pytest.mark.parametrize("op_type", ["Softmax", "LogSoftmax", "Hardmax"])
+    def test_softmax_family_13_12_unknown_rank(self, op_type: str) -> None:
+        initial = helper.make_operatorsetid("", 13)
+        with pytest.raises(RuntimeError, match="unknown input rank"):
+            self._converted(self._axis_graph(op_type, 1, None), initial, 12)
+        converted = self._converted(self._axis_graph(op_type, -1, None), initial, 12)
+        node = next(n for n in converted.graph.node if n.op_type == op_type)
+        assert node.attribute[0].i == -1
 
     @pytest.mark.parametrize("op_type", ["Softmax", "LogSoftmax", "Hardmax"])
     @pytest.mark.parametrize(
@@ -3310,8 +3367,15 @@ class TestVersionConverter:
     ) -> None:
         graph = self._axis_graph(op_type, axis, (1, 2, 3))
         converted = self._converted(graph, helper.make_operatorsetid("", 13), 12)
-        assert [n.op_type for n in converted.graph.node] == [op_type]
-        assert converted.graph.node[0].attribute[0].i == expected
+        ops = [n.op_type for n in converted.graph.node]
+        if expected == 2:
+            assert ops == [op_type]
+        else:
+            assert ops == ["Transpose", op_type, "Transpose"]
+        assert (
+            next(n for n in converted.graph.node if n.op_type == op_type).attribute[0].i
+            == 2
+        )
 
     @pytest.mark.parametrize("axis", [-2, -1, 0, 1])
     def test_scatter_10_11_valid_axis(self, axis: int) -> None:
@@ -3487,19 +3551,80 @@ class TestVersionConverter:
         )
         return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
 
-    @pytest.mark.parametrize(
-        "axis, expected", [(None, 2), (-1, 2), (0, 0), (1, 1), (2, 2)]
-    )
-    def test_hardmax_13_12(self, axis: int | None, expected: int) -> None:
-        values = np.arange(1, 25, dtype=np.float32).reshape(2, 3, 4)
-        model = self._hardmax_model(axis, (2, 3, 4))
-        converted = self._converted(model.graph, helper.make_operatorsetid("", 13), 12)
-        assert [n.op_type for n in converted.graph.node] == ["Hardmax"]
-        assert converted.graph.node[0].attribute[0].i == expected
-        np.testing.assert_array_equal(
-            ReferenceEvaluator(converted).run(None, {"X": values})[0],
-            ReferenceEvaluator(model).run(None, {"X": values})[0],
+    @skip_if_no_onnxruntime
+    @pytest.mark.parametrize("axis", [None, -1, -2, 0, 1, 2])
+    def test_hardmax_13_12(self, axis: int | None) -> None:
+        model = self._hardmax_model(axis, (1, 2, 3))
+        values = np.array([[[9, 8, 1], [9, 1, 7]]], dtype=np.float32)
+        self._check_13_12_ort(model, {"X": values})
+
+    @staticmethod
+    def _check_13_12_ort(model: ModelProto, feeds: dict[str, np.ndarray]) -> None:
+        import onnxruntime as ort  # noqa: PLC0415
+
+        model.ir_version = 8
+        converted = onnx.version_converter.convert_version(model, 12)
+        checker.check_model(converted, full_check=True)
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+
+        def run(m: ModelProto) -> list[np.ndarray]:
+            return ort.InferenceSession(
+                m.SerializeToString(), options, providers=["CPUExecutionProvider"]
+            ).run(None, feeds)
+
+        assert [v.name for v in converted.graph.output] == [
+            v.name for v in model.graph.output
+        ]
+        for actual, expected in zip(run(converted), run(model), strict=True):
+            assert actual.shape == expected.shape
+            np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+    @skip_if_no_onnxruntime
+    @pytest.mark.parametrize("op_type", ["Softmax", "LogSoftmax", "Hardmax"])
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_softmax_family_13_12_keeps_noninverse_reshape_or_rank_axis(
+        self, op_type: str, inverse: bool
+    ) -> None:
+        values = np.array([[[9, 8, 1], [9, 1, 7]]], dtype=np.float32)
+        nodes = [
+            helper.make_node("Flatten", ["X"], ["F"], axis=3 if inverse else 2),
+            helper.make_node(op_type, ["F"], ["S"], axis=-1),
+        ]
+        initializers = []
+        if inverse:
+            nodes.append(helper.make_node("Shape", ["X"], ["shape"]))
+            outputs = [helper.make_tensor_value_info("Y", TensorProto.FLOAT, (1, 2, 3))]
+        else:
+            initializers.append(
+                helper.make_tensor("shape", TensorProto.INT64, [2], [3, 2])
+            )
+            outputs = [
+                helper.make_tensor_value_info("S", TensorProto.FLOAT, (2, 3)),
+                helper.make_tensor_value_info("Y", TensorProto.FLOAT, (3, 2)),
+            ]
+        nodes.append(helper.make_node("Reshape", ["S", "shape"], ["Y"]))
+        graph = helper.make_graph(
+            nodes,
+            "test_softmax_family_13_12_reshape",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, (1, 2, 3))],
+            outputs,
+            initializers,
         )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+        self._check_13_12_ort(model, {"X": values})
+
+    @pytest.mark.parametrize("op_type", ["Hardmax", "Softmax", "LogSoftmax"])
+    def test_softmax_family_13_12_rejects_bfloat16(self, op_type: str) -> None:
+        graph = helper.make_graph(
+            [helper.make_node(op_type, ["X"], ["Y"], axis=-1)],
+            "test_softmax_family_13_12_bfloat16",
+            [helper.make_tensor_value_info("X", TensorProto.BFLOAT16, (1, 2))],
+            [helper.make_tensor_value_info("Y", TensorProto.BFLOAT16, (1, 2))],
+        )
+        with pytest.raises(RuntimeError, match="unallowed"):
+            self._converted(graph, helper.make_operatorsetid("", 13), 12)
 
     @pytest.mark.parametrize("axis", [0, 1, 2])
     def test_hardmax_13_12_flatten_reshape_roundtrip(self, axis: int) -> None:
@@ -3791,6 +3916,7 @@ class TestVersionConverter:
         node = converted.graph.node[0]
         assert node.op_type == "DequantizeLinear"
         assert not [a for a in node.attribute if a.name == "axis"]
+        model.ir_version = converted.ir_version = 8
         expected = ort.InferenceSession(
             model.SerializeToString(), providers=["CPUExecutionProvider"]
         ).run(None, feeds)[0]
